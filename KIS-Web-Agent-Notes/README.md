@@ -40,6 +40,7 @@
 | | [[06_WBS/02_milestones\|4일 마일스톤과 위험]] | 🔴 **핵심 문서** |
 | 07_Submit | [[07_Submit/01_readme_draft\|README 초안]] | 제출용 |
 | | [[07_Submit/02_scope_reduction\|범위 축소 설명서]] | 🔴 REQ-01 필수 제출물 |
+| 08_Deploy | [[08_Deploy/01_docker_migration\|Docker 배포 전환 기획서]] | Vercel → 컨테이너 셀프호스팅 (발표 이후 과제) |
 
 ---
 
