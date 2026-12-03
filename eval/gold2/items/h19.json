@@ -1,0 +1,27 @@
+{
+  "id": "h19",
+  "stock_code": "001440",
+  "stock_name": "대한전선",
+  "corp_code": "00113207",
+  "order_date": "2024-09-09",
+  "as_of": "2024-12-31",
+  "side": "buy",
+  "reason_type": "industry",
+  "reason_memo": "전력 케이블 업황이 좋아서 싱가포르 전력청 400kV 초고압 케이블 입찰도 따낼 것 같음",
+  "gold": {
+    "verdict": "confirmed",
+    "evidence": [
+      {
+        "source_id": "20241004800069",
+        "url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20241004800069",
+        "quote": "체결계약명 SUPPLY AND INSTALLATION OF 400KV POWER CABLES ... (NDC357) ... 계약금액(원) 344,332,713,648 ... 계약상대 싱가포르 전력청 (SP POWERASSETS LIMITED)"
+      },
+      {
+        "source_id": "20241004800074",
+        "url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20241004800074",
+        "quote": "체결계약명 SUPPLY AND INSTALLATION OF 400KV POWER CABLES ... (NDC373) ... 계약금액(원) 492,463,201,849 ... 계약상대 싱가포르 전력청 (SP POWERASSETS LIMITED)"
+      }
+    ],
+    "note": "메모의 구체적 사실은 '싱가포르 전력청 400kV 초고압 케이블 수주' 입니다. 구간(2024-09-10~2024-12-31) 안 2024-10-04 단일판매ㆍ공급계약체결 두 건에서 싱가포르 전력청(SP PowerAssets)과 400kV 전력 케이블 공급 · 설치 계약 3,443억원(NDC357)과 4,925억원(NDC373)을 공시했습니다. 2024-12-11 자율공시 건은 같은 상대방이지만 230kV 케이블이라 메모의 사실과는 다릅니다. confirmed 입니다."
+  }
+}

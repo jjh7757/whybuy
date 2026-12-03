@@ -44,3 +44,4 @@ next-env.d.ts
 /eval/results/
 /eval/gold/tools/cache/
 __pycache__/
+/eval/gold2/tools/cache/
