@@ -412,9 +412,8 @@ export async function getDividends(stockCode: string): Promise<Dividend[]> {
 /**
  * 배당기준일이 `fromYmd` ~ `toYmd`(YYYYMMDD) 사이인 배당 내역을 최신순으로 반환합니다.
  *
- * 🔴 `getDividends` 에서 기간만 인자로 뺀 함수입니다. 근거 확인 보고서의 배당
- * 도구(lib/report/tools.ts)는 "매수일 다음 날 ~ 기준일" 확인 구간에 맞춰 과거
- * 기간을 물어야 해서, 오늘 기준 2년으로 고정된 원래 함수를 그대로 쓸 수 없습니다.
+ * `getDividends` 에서 기간만 인자로 뺀 함수입니다. 근거 확인 보고서의 배당 도구는
+ * 2차(설계서 13.2)부터 KIS 대신 배당결정 공시 본문에서 금액을 읽으므로 지금은 쓰지 않습니다.
  */
 export async function getDividendsBetween(
   stockCode: string,

@@ -1,5 +1,28 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getDividend, getFinancials, hasNewDisclosures, listDisclosures, sourcesOf, yoy } from "@/lib/report/tools";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  createDocReader,
+  getDividend,
+  getFinancials,
+  hasNewDisclosures,
+  listDisclosures,
+  readDisclosure,
+  sourcesOf,
+  yoy,
+} from "@/lib/report/tools";
+
+/** 실제 DART document.xml 응답(zip). 키 없이 돌도록 저장해 둔 것입니다(URL · 키는 저장하지 않음). */
+const FIXTURES = path.resolve(__dirname, "../fixtures/dart");
+const docResponse = (url: URL) => {
+  const file = path.join(FIXTURES, `${url.searchParams.get("rcept_no")}.zip`);
+  if (!fs.existsSync(file)) {
+    return new Response("<result><status>014</status><message>파일이 존재하지 않습니다.</message></result>", {
+      status: 200,
+    });
+  }
+  return new Response(fs.readFileSync(file), { status: 200 });
+};
 
 type Handler = (url: URL) => unknown;
 
@@ -156,55 +179,76 @@ describe("yoy", () => {
   });
 });
 
-describe("getDividend", () => {
-  const dart = () =>
-    mockFetch(() => ({
-      status: "000",
-      message: "",
-      total_page: 1,
-      list: [
-        item("20230131", "현금ㆍ현물배당결정", "20230131000001"), // 구간 전
-        item("20231215", "현금ㆍ현물배당을위한주주명부폐쇄(기준일)결정"), // 배당결정 아님
-        item("20240130", "현금ㆍ현물배당결정", "20240130000002"), // 구간 안
-        item("20240305", "단일판매ㆍ공급계약체결"),
-      ],
-    }));
+describe("readDisclosure", () => {
+  it("document.xml(zip)을 받아 종류별 항목을 뽑고, 같은 공시는 한 번만 받는다", async () => {
+    const fetch = mockFetch(docResponse);
+    const reader = createDocReader();
+    const item = { source_id: "20250214900533", title: "단일판매ㆍ공급계약체결(자율공시)", date: "2025-02-14", url: "u" };
+    const r = await readDisclosure(item, reader);
+    await readDisclosure(item, reader);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(reader.fetched()).toBe(1);
+    expect(r).toMatchObject({ ok: true, kind: "supply_contract", corrected: false });
+    expect(r.fields).toMatchObject({ 계약명: "TMMR 3차 양산", 계약상대: "한화시스템 주식회사", "계약금액(원)": 3714679100 });
+    // 인용 대조 글에는 본문 전체와 뽑은 항목이 들어간다
+    const [src] = sourcesOf(r);
+    expect(src.corpus.join("\n")).toContain("한화시스템 구미사업장");
+    expect(src.corpus).toContain("계약상대: 한화시스템 주식회사");
+  });
 
-  it("구간 안 결정 공시에 주당 배당금을 묶고 직전 같은 종류와 비교한다", async () => {
-    dart();
-    const fetchAmounts = vi.fn(async () => [
-      { recordDate: "2023.12.31", payDate: "2024.04.19", kind: "결산배당", perShare: 361 },
-      { recordDate: "2023.09.30", payDate: "2023.11.20", kind: "분기배당", perShare: 361 },
-      { recordDate: "2022.12.31", payDate: "2023.04.14", kind: "결산배당", perShare: 300 },
-      // 기준일 뒤 · 구간 안 결정 공시와 안 묶이는 배당은 보여 주지 않음(미래 사실)
-      { recordDate: "2024.06.30", payDate: "2024.08.20", kind: "분기배당", perShare: 400 },
-    ]);
-    const r = await getDividend("00126380", "2024-01-02", "2024-03-31", { stockCode: "005930", fetchAmounts });
+  it("DART 가 zip 대신 오류 글을 주면 ok:false(throw 없음)", async () => {
+    mockFetch(docResponse);
+    const r = await readDisclosure({ source_id: "20000101000000", title: "x", date: "2000-01-01", url: "u" }, createDocReader());
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("014");
+  });
+});
+
+describe("getDividend", () => {
+  // 삼성전자 분기배당: 2024-07-31(구간 전) · 2024-10-31(구간 안)
+  const list = () => ({
+    status: "000",
+    message: "",
+    total_page: 1,
+    list: [
+      item("20240731", "현금ㆍ현물배당결정", "20240731800056"),
+      item("20240901", "현금ㆍ현물배당결정(자회사의 주요경영사항)", "20240901000009"), // 자회사 배당 → 뺌
+      item("20241015", "현금ㆍ현물배당을위한주주명부폐쇄(기준일)결정", "20241015000009"), // 기준일만 → 뺌
+      item("20241031", "현금ㆍ현물배당결정", "20241031800046"),
+      item("20241105", "단일판매ㆍ공급계약체결", "20241105000001"),
+    ],
+  });
+
+  it("구간 안 배당결정의 주당 배당금 · 종류를 본문에서 읽고, 직전 같은 종류와 비교한다(KIS 없이)", async () => {
+    const fetch = mockFetch((url) => (url.pathname.endsWith("list.json") ? list() : docResponse(url)));
+    const reader = createDocReader();
+    const r = await getDividend("00126380", "2024-08-01", "2024-12-31", reader);
     expect(r.ok).toBe(true);
     expect(r.decisionsInWindow).toHaveLength(1);
     const d = r.decisionsInWindow[0];
-    expect(d).toMatchObject({ source_id: "20240130000002", perShare: 361, kind: "결산", recordDate: "2023-12-31" });
-    expect(d.previous).toMatchObject({ recordDate: "2022-12-31", perShare: 300 });
-    expect(d.changePct).toBeCloseTo(20.3, 1);
-    expect(r.earlierDecisions.map((e) => e.source_id)).toEqual(["20230131000001"]);
-    const ids = sourcesOf(r).map((s) => s.source_id);
-    expect(ids).not.toContain("div:2024-06-30:분기");
-    // KIS 기간 인자는 YYYYMMDD
-    const [, from, to] = fetchAmounts.mock.calls[0] as unknown as [string, string, string];
-    expect(from).toMatch(/^\d{8}$/);
-    expect(to).toMatch(/^\d{8}$/);
+    expect(d).toMatchObject({ source_id: "20241031800046", perShare: 361, kind: "분기", recordDate: "2024-09-30" });
+    expect(d.previous).toMatchObject({ source_id: "20240731800056", perShare: 361, kind: "분기" });
+    expect(d).toMatchObject({ changePct: 0, direction: "flat" });
+    expect(r.earlierDecisions.map((e) => [e.source_id, e.perShare])).toEqual([["20240731800056", 361]]);
+    // 본문은 배당결정 두 건만 받음(자회사 · 기준일 공시는 열지 않음)
+    const docCalls = fetch.mock.calls.filter((c) => String(c[0]).includes("document.xml"));
+    expect(docCalls).toHaveLength(2);
+    expect(reader.fetched()).toBe(2);
+    // 출처에 금액이 붙고(13.1 검사용), 본문 글로 인용을 대조할 수 있다
+    const src = sourcesOf(r).find((s) => s.source_id === "20241031800046")!;
+    expect(src.dividendPerShare).toBe(361);
+    expect(src.fact).toContain("주당 361원");
+    expect(src.corpus.join("\n")).toContain("분기배당");
+    // 구간을 넓게(1년 전부터) 묻는다
+    const listUrl = new URL(String(fetch.mock.calls[0][0]));
+    expect(listUrl.searchParams.get("bgn_de")).toBe("20230628");
   });
 
-  it("주당 배당금을 못 받아도 공시 목록은 돌려준다(throw 없음)", async () => {
-    dart();
-    const r = await getDividend("00126380", "2024-01-02", "2024-03-31", {
-      stockCode: "005930",
-      fetchAmounts: async () => {
-        throw new Error("KIS 호출 실패");
-      },
-    });
+  it("본문을 못 받아도 공시는 돌려주고 금액만 null(throw 없음)", async () => {
+    mockFetch((url) => (url.pathname.endsWith("list.json") ? list() : new Response("err", { status: 500 })));
+    const r = await getDividend("00126380", "2024-08-01", "2024-12-31", createDocReader());
     expect(r.ok).toBe(true);
-    expect(r.amountsError).toContain("KIS");
-    expect(r.decisionsInWindow[0]).toMatchObject({ source_id: "20240130000002", perShare: null });
+    expect(r.decisionsInWindow[0]).toMatchObject({ source_id: "20241031800046", perShare: null, previous: null });
+    expect(sourcesOf(r).find((s) => s.source_id === "20241031800046")!.dividendPerShare).toBeNull();
   });
 });

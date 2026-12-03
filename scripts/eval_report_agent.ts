@@ -44,6 +44,10 @@ type Row = {
   evidence: Array<{ source_id: string; url: string; quote: string; fact: string | null }>;
   gold_source_ids: string[];
   fabricated: number;
+  /** 출처 글에 그대로 없어 버린 인용 수(13.2) */
+  dropped_quotes: number;
+  /** 실제로 받은 공시 본문 수 */
+  read_calls: number;
   toolCalls: number;
   llmCalls: number;
   ms: number;
@@ -80,9 +84,6 @@ async function main() {
   if (missing.length) {
     console.error(`환경변수가 없습니다: ${missing.join(", ")} (.env.local 확인)`);
     process.exit(2);
-  }
-  if (!process.env.KIS_APP_KEY) {
-    console.warn("KIS 키가 없어 배당 근거의 주당 배당금은 비어 있습니다(공시 목록만 봅니다).");
   }
 
   // 키를 읽은 뒤에 불러와야 모듈 맨 위에서 읽는 상수(lib/gemini.ts 의 API_KEY)가 채워집니다.
@@ -126,6 +127,8 @@ async function main() {
       evidence: result.evidence.map((e) => ({ source_id: e.source_id, url: e.url, quote: e.quote, fact: e.fact })),
       gold_source_ids: (g.gold.evidence ?? []).map((e) => e.source_id),
       fabricated: result.fabricated,
+      dropped_quotes: result.droppedQuotes,
+      read_calls: result.readCalls,
       toolCalls: result.toolCalls,
       llmCalls: result.llmCalls,
       ms: result.ms,
@@ -137,9 +140,9 @@ async function main() {
     console.log(
       `[${n + 1}/${items.length}] ${row.id} ${row.reason_type}: ${row.verdict} (정답 ${row.gold_verdict}) ${
         row.match ? "일치" : "불일치"
-      } · 도구 ${row.toolCalls} · LLM ${row.llmCalls} · ${(row.ms / 1000).toFixed(1)}초${
+      } · 도구 ${row.toolCalls} · 본문 ${row.read_calls} · LLM ${row.llmCalls} · ${(row.ms / 1000).toFixed(1)}초${
         row.fabricated ? ` · 지어낸 출처 ${row.fabricated}` : ""
-      }${row.status === "failed" ? ` · 실패(${row.error})` : ""}`,
+      }${row.dropped_quotes ? ` · 버린 인용 ${row.dropped_quotes}` : ""}${row.status === "failed" ? ` · 실패(${row.error})` : ""}`,
     );
     if (n < items.length - 1 && gapMs > 0) await sleep(gapMs);
   }
@@ -156,13 +159,17 @@ async function main() {
   console.log(
     `지어낸 출처(검사에 걸림): ${fabricatedRows.length}건 / 출처 ${rows.reduce((s, r) => s + r.fabricated, 0)}개`,
   );
+  const dropped = rows.reduce((s, r) => s + r.dropped_quotes, 0);
+  console.log(`버린 인용(출처 글에 그대로 없음): ${rows.filter((r) => r.dropped_quotes > 0).length}건 / 인용 ${dropped}개`);
   console.log(`실패(LLM · 답 읽기): ${rows.filter((r) => r.status === "failed").length}건`);
   const secs = rows.map((r) => r.ms / 1000).sort((a, b) => a - b);
   console.log(
     `시간(초) 중앙 ${percentile(secs, 0.5).toFixed(1)} / p90 ${percentile(secs, 0.9).toFixed(1)} / 최대 ${(secs.at(-1) ?? 0).toFixed(1)}`,
   );
-  const avg = (k: "toolCalls" | "llmCalls") => (rows.reduce((s, r) => s + r[k], 0) / Math.max(1, rows.length)).toFixed(2);
-  console.log(`평균 도구 호출 ${avg("toolCalls")} · 평균 LLM 호출 ${avg("llmCalls")}`);
+  const avg = (k: "toolCalls" | "llmCalls" | "read_calls") => (rows.reduce((s, r) => s + r[k], 0) / Math.max(1, rows.length)).toFixed(2);
+  console.log(
+    `평균 도구 호출 ${avg("toolCalls")} · 평균 본문 열기 ${avg("read_calls")} · 평균 LLM 호출 ${avg("llmCalls")}`,
+  );
   console.log(`결과 파일: ${path.relative(root, outPath)}`);
 }
 

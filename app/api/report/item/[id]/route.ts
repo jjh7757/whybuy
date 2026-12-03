@@ -90,6 +90,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       status: result.status,
       tool_calls: result.toolCalls,
       llm_calls: result.llmCalls,
+      read_calls: result.readCalls,
+      dropped_quotes: result.droppedQuotes,
       ms: result.ms,
       fabricated: result.fabricated,
       tools_used: result.toolsUsed,

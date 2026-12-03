@@ -1,8 +1,18 @@
 import "server-only";
 import { addDays, compact, daysBetween, fromDigits } from "@/lib/report/dates";
+import {
+  decodeDocument,
+  disclosureKind,
+  extractFields,
+  isDividendDecisionTitle,
+  unzip,
+  type Correction,
+  type DisclosureKind,
+  type DocumentFields,
+} from "@/lib/report/disclosure";
 
 /**
- * 근거 확인 에이전트의 도구 셋(설계서 5.3)입니다.
+ * 근거 확인 에이전트의 도구 셋(설계서 5.3 · 13.2)입니다.
  *
  * 🔴 모든 도구가 확인 구간(since = 매수일 다음 날, until = 기준일)을 인자로 받습니다.
  * "오늘 기준 최근 N일" 로 물으면 같은 주문을 다른 날 평가할 때 답이 바뀌어,
@@ -36,6 +46,13 @@ export type SourceInfo = {
   date?: string;
   /** 화면에 그대로 보여 줄 코드 계산 숫자(LLM 글에서 가져오지 않음) */
   fact?: string;
+  /**
+   * 인용 대조용 글 묶음(13.2). LLM 의 quote 가 이 가운데 하나 안에 문자 그대로 있어야
+   * 증거로 남습니다. 목록은 제목 · 날짜, 재무는 제목 · 숫자 문장, 본문은 본문 전체 · 뽑은 항목.
+   */
+  corpus: string[];
+  /** 코드가 본문에서 읽은 보통주 1주당 배당금(무배당 0). 배당 판정 검사(13.1)가 봅니다. */
+  dividendPerShare?: number | null;
 };
 
 export type DisclosureItem = { source_id: string; title: string; date: string; url: string };
@@ -354,18 +371,127 @@ export async function getFinancials(corpCode: string, since: string, until: stri
   };
 }
 
+// ─── 공시 본문 읽기(13.2) ────────────────────────────────────────────
+
+export type DocFetch = { ok: true; html: string } | { ok: false; error: string };
+
+/**
+ * 한 번의 실행(주문 하나) 동안 공시 본문을 받아 두는 곳입니다.
+ *
+ * 같은 공시를 get_dividend 와 read_disclosure 가 둘 다 열어도 DART 에는 한 번만 묻고,
+ * `fetched()` 가 실제로 받은 본문 수(평가의 read_calls)를 셉니다.
+ */
+export type DocReader = {
+  fetch(rceptNo: string): Promise<DocFetch>;
+  fetched(): number;
+};
+
+/** DART document.xml(zip) 한 건을 받아 본문 HTML 을 꺼냅니다. throw 안 함. */
+export async function fetchDocumentHtml(rceptNo: string): Promise<DocFetch> {
+  try {
+    const url = new URL(`${DART_BASE}/document.xml`);
+    url.searchParams.set("crtfc_key", dartKey());
+    url.searchParams.set("rcept_no", rceptNo);
+    const res = await fetch(url, { signal: AbortSignal.timeout(DART_TIMEOUT_MS) });
+    if (!res.ok) return { ok: false, error: `DART HTTP ${res.status}` };
+    const buf = Buffer.from(await res.arrayBuffer());
+    const entries = unzip(buf);
+    if (!entries || entries.length === 0) {
+      // DART 는 오류(키 · 없는 접수번호 등)를 zip 이 아닌 글로 줍니다. 상태 코드만 남깁니다.
+      const status = /<status>(\d+)<\/status>/.exec(buf.toString("utf-8"))?.[1] ?? "?";
+      return { ok: false, error: `DART 본문 없음(status ${status})` };
+    }
+    // 본문은 `<접수번호>.xml`, 그 밖은 첨부입니다.
+    const main = entries.find((e) => e.name.startsWith(rceptNo)) ?? entries[0];
+    return { ok: true, html: decodeDocument(main.data) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function createDocReader(fetcher: (rceptNo: string) => Promise<DocFetch> = fetchDocumentHtml): DocReader {
+  const cache = new Map<string, Promise<DocFetch>>();
+  return {
+    fetch(rceptNo) {
+      let p = cache.get(rceptNo);
+      if (!p) {
+        p = fetcher(rceptNo);
+        cache.set(rceptNo, p);
+      }
+      return p;
+    },
+    fetched: () => cache.size,
+  };
+}
+
+export type ReadDisclosureResult = {
+  tool: "read_disclosure";
+  ok: boolean;
+  source_id: string;
+  title: string;
+  date: string;
+  url: string;
+  kind: DisclosureKind;
+  corrected: boolean;
+  /** 코드가 뽑은 항목(13.2 표) */
+  fields: Record<string, string | number | null>;
+  /** 정정 공시의 정정항목 / 정정전 / 정정후 */
+  corrections: Correction[];
+  /** "그 밖" 공시만: 본문 앞쪽 2,000자 */
+  excerpt?: string;
+  error?: string;
+  /** 아래 `_` 로 시작하는 칸은 LLM 에게 보내지 않습니다(forLlm) — 인용 대조 · 검사용 */
+  _fullText?: string;
+  _dividendPerShare?: number | null;
+  _dividendKindRaw?: string | null;
+};
+
+/**
+ * 도구 4. 공시 하나의 본문을 열어 코드가 항목을 뽑아 돌려줍니다.
+ *
+ * 🔴 어느 공시를 열 수 있는지(이번 실행 목록 · 구간 안)는 호출부(에이전트)가 먼저 거릅니다.
+ * 여기서는 받은 공시 정보(접수번호 · 제목 · 날짜)를 그대로 믿습니다.
+ */
+export async function readDisclosure(item: DisclosureItem, reader: DocReader): Promise<ReadDisclosureResult> {
+  const base = {
+    tool: "read_disclosure" as const,
+    source_id: item.source_id,
+    title: item.title,
+    date: item.date,
+    url: item.url,
+    kind: disclosureKind(item.title),
+  };
+  const doc = await reader.fetch(item.source_id);
+  if (!doc.ok) return { ...base, ok: false, corrected: false, fields: {}, corrections: [], error: doc.error };
+  const f: DocumentFields = extractFields(doc.html, item.title);
+  return {
+    ...base,
+    ok: true,
+    kind: f.kind,
+    corrected: f.corrected,
+    fields: f.fields,
+    corrections: f.corrections,
+    ...(f.excerpt !== null ? { excerpt: f.excerpt } : {}),
+    _fullText: f.fullText,
+    _dividendPerShare: f.kind === "dividend_decision" ? f.dividendPerShare : undefined,
+    _dividendKindRaw: f.dividendKindRaw,
+  };
+}
+
 // ─── 도구 3. 배당 ────────────────────────────────────────────────────
 
-/** lib/kis.ts `getDividendsBetween` 과 같은 꼴(날짜는 "YYYY.MM.DD"). */
-export type DividendRow = { recordDate: string; payDate: string; kind: string; perShare: number };
-export type DividendAmountsFetcher = (stockCode: string, fromYmd: string, toYmd: string) => Promise<DividendRow[]>;
-
 export type DividendDecision = DisclosureItem & {
-  /** KIS 배당 일정에서 이 결정에 맞춘 값(못 맞추면 null) */
-  perShare: number | null;
+  /** 본문에서 읽은 배당 종류(결산 · 중간 · 분기). 못 읽으면 null */
   kind: string | null;
+  /** 본문에서 읽은 보통주 1주당 배당금(무배당 0). 못 읽으면 null */
+  perShare: number | null;
   recordDate: string | null;
-  previous: { source_id: string; recordDate: string; kind: string; perShare: number } | null;
+  readError?: string;
+};
+
+export type DividendDecisionInWindow = DividendDecision & {
+  /** 직전 같은 종류 배당결정(구간 전 · 구간 안 모두에서 찾음) */
+  previous: { source_id: string; date: string; kind: string; perShare: number } | null;
   changePct: number | null;
   direction: "up" | "down" | "flat" | null;
 };
@@ -375,25 +501,21 @@ export type DividendResult = {
   ok: boolean;
   since: string;
   until: string;
-  /** 구간 안 배당결정 공시 */
-  decisionsInWindow: DividendDecision[];
-  /** 구간 전 약 1년 안 배당결정 공시(배당을 정하는 때가 언제였는지 보려는 것) */
-  earlierDecisions: DisclosureItem[];
-  /** 구간 전 배당 내역(기준일 최신순, 최대 4건) */
-  history: Array<{ source_id: string; recordDate: string; kind: string; perShare: number }>;
-  amountsError?: string;
+  /** 구간 안 배당결정 공시(본문에서 금액을 읽음) */
+  decisionsInWindow: DividendDecisionInWindow[];
+  /** 구간 전 약 1년 안 배당결정 공시(배당을 정하는 때 · 직전 금액을 보려는 것) */
+  earlierDecisions: DividendDecision[];
   error?: string;
+  /** 인용 대조용 본문(접수번호 → 본문 글). LLM 에게 보내지 않습니다. */
+  _texts?: Record<string, string>;
 };
 
 /** 구간 전 몇 일까지 지난 배당결정을 볼지(결산 배당이 1년에 한 번이라 1년 + 여유) */
 const DIVIDEND_LOOKBACK_DAYS = 400;
-/** 배당결정 공시일과 KIS 배당기준일을 같은 배당으로 묶는 최대 거리 */
-const DIVIDEND_MATCH_DAYS = 75;
+/** 한 번에 여는 배당결정 본문 수 상한(분기배당 회사도 구간 안 + 1년치가 들어가게) */
+const DIVIDEND_MAX_BODIES = 10;
 
-const isDividendDecision = (title: string) =>
-  title.includes("배당") && title.includes("결정") && !title.includes("기준일") && !title.includes("주주명부");
-
-/** KIS 배당종류 글을 결산 · 중간 · 분기로 맞춥니다(같은 종류끼리만 비교, 5.2.1). */
+/** 배당 종류 글을 결산 · 중간 · 분기로 맞춥니다(같은 종류끼리만 비교, 5.2.1). */
 export function dividendKind(raw: string): string {
   if (raw.includes("분기")) return "분기";
   if (raw.includes("중간")) return "중간";
@@ -401,164 +523,168 @@ export function dividendKind(raw: string): string {
   return raw.trim() || "기타";
 }
 
-const defaultAmounts: DividendAmountsFetcher = async (code, from, to) => {
-  const { getDividendsBetween } = await import("@/lib/kis");
-  return getDividendsBetween(code, from, to);
-};
-
 /**
  * 도구 3. 구간 안 배당결정 공시와 그 주당 배당금, 직전 같은 종류 배당과의 비교.
  *
- * 공시(접수번호 · 날짜)는 DART, 주당 배당금은 기존 배당 탭과 같은 KIS 배당 일정
- * (`getDividendsBetween`)에서 가져와 공시일과 가장 가까운 기준일로 묶습니다.
- *
- * 🔴 기준일이 구간 뒤인 배당은 "구간 안 결정 공시" 에 묶였을 때만 보여 줍니다.
- * 그냥 다 보여 주면 기준일 뒤에 나온 미래 사실이 판정에 새어 듭니다.
+ * 🔴 주당 배당금은 KIS 가 아니라 **배당결정 공시 본문**에서 읽습니다(13.2). 1차 채점에서
+ * KIS 키 문제로 금액이 비어 배당 8건 중 5건이 "아직 모름" 이 된 것을 없애려는 것입니다.
+ * 직전 같은 종류 배당도 구간 전 약 1년의 배당결정 본문에서 읽습니다. 증감률은 코드 계산.
+ * "(자회사의 주요경영사항)" 배당결정은 자회사 것이라 뺍니다.
  */
 export async function getDividend(
   corpCode: string,
   since: string,
   until: string,
-  options: { stockCode?: string; fetchAmounts?: DividendAmountsFetcher } = {},
+  reader: DocReader,
 ): Promise<DividendResult> {
   const base = { tool: "get_dividend" as const, since, until };
-  const lookFrom = addDays(since, -DIVIDEND_LOOKBACK_DAYS);
-  const list = await fetchDartList(corpCode, lookFrom, until, "I");
-  if (!list.ok) {
-    return { ...base, ok: false, decisionsInWindow: [], earlierDecisions: [], history: [], error: list.error };
-  }
-  const decisions = list.items.filter((d) => isDividendDecision(d.title));
-  const inWindow = decisions.filter((d) => d.date >= since);
-  const earlier = decisions.filter((d) => d.date < since);
+  const list = await fetchDartList(corpCode, addDays(since, -DIVIDEND_LOOKBACK_DAYS), until, "I");
+  if (!list.ok) return { ...base, ok: false, decisionsInWindow: [], earlierDecisions: [], error: list.error };
 
-  let rows: Array<DividendRow & { ymd: string; kindN: string }> = [];
-  let amountsError: string | undefined;
-  if (options.stockCode) {
-    try {
-      const fetched = await (options.fetchAmounts ?? defaultAmounts)(
-        options.stockCode,
-        compact(addDays(lookFrom, -30)),
-        compact(addDays(until, DIVIDEND_MATCH_DAYS)),
-      );
-      rows = fetched
-        .map((r) => ({ ...r, ymd: fromDigits(r.recordDate), kindN: dividendKind(r.kind) }))
-        .filter((r) => r.ymd && r.perShare > 0);
-    } catch (err) {
-      amountsError = err instanceof Error ? err.message : String(err);
-    }
-  } else {
-    amountsError = "종목코드가 없어 주당 배당금을 가져오지 못했습니다.";
-  }
+  const all = list.items.filter((d) => isDividendDecisionTitle(d.title));
+  // 구간 안은 모두, 구간 전은 최근 것부터 상한까지 엽니다.
+  const inWin = all.filter((d) => d.date >= since);
+  const before = all.filter((d) => d.date < since).slice(-Math.max(0, DIVIDEND_MAX_BODIES - inWin.length));
+  const texts: Record<string, string> = {};
 
-  const rowId = (r: { ymd: string; kindN: string }) => `div:${r.ymd}:${r.kindN}`;
-  const used = new Set<string>();
-  const decisionsInWindow: DividendDecision[] = inWindow.map((d) => {
-    const candidates = rows
-      .filter((r) => !used.has(rowId(r)) && Math.abs(daysBetween(d.date, r.ymd)) <= DIVIDEND_MATCH_DAYS)
-      .sort((a, b) => Math.abs(daysBetween(d.date, a.ymd)) - Math.abs(daysBetween(d.date, b.ymd)));
-    const hit = candidates[0];
-    if (!hit) {
-      return { ...d, perShare: null, kind: null, recordDate: null, previous: null, changePct: null, direction: null };
-    }
-    used.add(rowId(hit));
-    const prev = rows
-      .filter((r) => r.kindN === hit.kindN && r.ymd < hit.ymd)
-      .sort((a, b) => (a.ymd < b.ymd ? 1 : -1))[0];
-    const change = yoy(hit.perShare, prev?.perShare ?? null);
+  const read = async (d: DisclosureItem): Promise<DividendDecision> => {
+    const r = await readDisclosure(d, reader);
+    if (!r.ok) return { ...d, kind: null, perShare: null, recordDate: null, readError: r.error };
+    if (r._fullText) texts[d.source_id] = r._fullText;
     return {
       ...d,
-      perShare: hit.perShare,
-      kind: hit.kindN,
-      recordDate: hit.ymd,
-      previous: prev ? { source_id: rowId(prev), recordDate: prev.ymd, kind: prev.kindN, perShare: prev.perShare } : null,
+      kind: r._dividendKindRaw ? dividendKind(r._dividendKindRaw) : null,
+      perShare: r._dividendPerShare ?? null,
+      recordDate: typeof r.fields["배당기준일"] === "string" ? (r.fields["배당기준일"] as string) : null,
+    };
+  };
+  const earlier = await Promise.all(before.map(read));
+  const current = await Promise.all(inWin.map(read));
+
+  const known = [...earlier, ...current].filter((d) => d.kind !== null && d.perShare !== null);
+  const decisionsInWindow: DividendDecisionInWindow[] = current.map((d) => {
+    const prev =
+      d.kind === null
+        ? undefined
+        : known
+            .filter((k) => k.kind === d.kind && k.source_id !== d.source_id && k.date < d.date)
+            .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))[0];
+    const change = yoy(d.perShare, prev?.perShare ?? null);
+    return {
+      ...d,
+      previous: prev ? { source_id: prev.source_id, date: prev.date, kind: prev.kind!, perShare: prev.perShare! } : null,
       changePct: change.yoyPct,
       direction: change.direction,
     };
   });
 
-  // 직전 비교 대상으로 쓰인 행은 구간 뒤 기준일이어도 결정 공시가 구간 안이므로 괜찮습니다.
-  const history = rows
-    .filter((r) => r.ymd < since && !used.has(rowId(r)))
-    .sort((a, b) => (a.ymd < b.ymd ? 1 : -1))
-    .slice(0, 4)
-    .map((r) => ({ source_id: rowId(r), recordDate: r.ymd, kind: r.kindN, perShare: r.perShare }));
-
-  return { ...base, ok: true, decisionsInWindow, earlierDecisions: earlier, history, amountsError };
+  return { ...base, ok: true, decisionsInWindow, earlierDecisions: earlier, _texts: texts };
 }
 
 // ─── 출처 모으기 ─────────────────────────────────────────────────────
 
-export type ToolResult = DisclosuresResult | FinancialsResult | DividendResult;
+export type ToolResult = DisclosuresResult | FinancialsResult | DividendResult | ReadDisclosureResult;
 
 const won = (n: number) => `${n.toLocaleString("ko-KR")}원`;
 const pct = (p: number | null) => (p === null ? "증감률 계산 불가" : `${p > 0 ? "+" : ""}${p.toFixed(1)}%`);
 
+const fieldLines = (fields: Record<string, string | number | null>) =>
+  Object.entries(fields)
+    .filter(([, v]) => v !== null && v !== "")
+    .map(([k, v]) => `${k}: ${v}`);
+
+const dividendFact = (perShare: number | null, kind: string | null) =>
+  perShare === null ? undefined : `주당 ${won(perShare)}${kind ? `(${kind})` : ""}`;
+
 /**
- * 도구 결과에서 판정의 출처로 쓸 수 있는 id 를 모읍니다.
- * 검사(5.4)는 LLM 이 든 `source_id` 가 여기 있는지만 봅니다.
+ * 도구 결과에서 판정의 출처로 쓸 수 있는 id 와 인용 대조용 글을 모읍니다.
+ * 검사(5.4 · 13.1 · 13.2)는 LLM 이 든 `source_id` 가 여기 있는지, quote 가 그 글 안에 있는지 봅니다.
  */
 export function sourcesOf(result: ToolResult): SourceInfo[] {
   if (result.tool === "list_disclosures") {
-    return result.items.map((d) => ({ source_id: d.source_id, url: d.url, title: d.title, date: d.date }));
-  }
-  if (result.tool === "get_financials") {
-    if (!result.report) return [];
-    const r = result.report;
-    const out: SourceInfo[] = [{ source_id: r.source_id, url: r.url, title: r.title, date: r.date }];
-    for (const l of result.lines) {
-      out.push({
-        source_id: l.source_id,
-        url: r.url,
-        title: `${r.title} ${l.account}(${l.basis}, ${r.fsDiv})`,
-        date: r.date,
-        fact:
-          l.current !== null && l.previous !== null
-            ? `${l.account}(${l.basis}) ${won(l.current)} — 전년 같은 기간 ${won(l.previous)} 대비 ${pct(l.yoyPct)}`
-            : `${l.account}(${l.basis}) 값이 비어 비교하지 못했습니다.`,
-      });
-    }
-    return out;
-  }
-  const out: SourceInfo[] = [];
-  for (const d of result.decisionsInWindow) {
-    out.push({
+    return result.items.map((d) => ({
       source_id: d.source_id,
       url: d.url,
       title: d.title,
       date: d.date,
-      fact:
-        d.perShare === null
-          ? undefined
-          : d.previous
-            ? `주당 ${won(d.perShare)}(${d.kind}) — 직전 같은 종류 ${won(d.previous.perShare)} 대비 ${pct(d.changePct)}`
-            : `주당 ${won(d.perShare)}(${d.kind}) — 직전 같은 종류 배당 없음`,
-    });
-    if (d.previous) {
+      // LLM 이 본 JSON 꼴 그대로 옮겨도 맞도록 그 글도 넣습니다.
+      corpus: [d.title, d.date, JSON.stringify({ source_id: d.source_id, title: d.title, date: d.date })],
+    }));
+  }
+  if (result.tool === "get_financials") {
+    if (!result.report) return [];
+    const r = result.report;
+    const out: SourceInfo[] = [
+      { source_id: r.source_id, url: r.url, title: r.title, date: r.date, corpus: [r.title, r.date, r.period] },
+    ];
+    for (const l of result.lines) {
+      const fact =
+        l.current !== null && l.previous !== null
+          ? `${l.account}(${l.basis}) ${won(l.current)} — 전년 같은 기간 ${won(l.previous)} 대비 ${pct(l.yoyPct)}`
+          : `${l.account}(${l.basis}) 값이 비어 비교하지 못했습니다.`;
+      const title = `${r.title} ${l.account}(${l.basis}, ${r.fsDiv})`;
       out.push({
-        source_id: d.previous.source_id,
-        url: d.url,
-        title: `직전 ${d.previous.kind} 배당(기준일 ${d.previous.recordDate})`,
-        date: d.previous.recordDate,
-        fact: `주당 ${won(d.previous.perShare)}`,
+        source_id: l.source_id,
+        url: r.url,
+        title,
+        date: r.date,
+        fact,
+        // LLM 이 본 꼴(JSON 의 날 숫자)로 옮겨도 맞도록 그 글도 넣습니다.
+        corpus: [title, fact, JSON.stringify(l)],
       });
     }
+    return out;
   }
-  for (const d of result.earlierDecisions) {
-    out.push({ source_id: d.source_id, url: d.url, title: d.title, date: d.date });
+  if (result.tool === "read_disclosure") {
+    if (!result.ok) return [];
+    const isDividend = result.kind === "dividend_decision";
+    return [
+      {
+        source_id: result.source_id,
+        url: result.url,
+        title: result.title,
+        date: result.date,
+        fact: isDividend ? dividendFact(result._dividendPerShare ?? null, result._dividendKindRaw ?? null) : undefined,
+        corpus: [
+          result.title,
+          result.date,
+          result._fullText ?? "",
+          ...fieldLines(result.fields),
+          JSON.stringify(forLlmValue(result)),
+          ...result.corrections.map((c) => `${c.item}: ${c.before} → ${c.after}`),
+        ],
+        ...(isDividend ? { dividendPerShare: result._dividendPerShare ?? null } : {}),
+      },
+    ];
   }
-  for (const h of result.history) {
-    out.push({
-      source_id: h.source_id,
-      url: "",
-      title: `${h.kind} 배당(기준일 ${h.recordDate})`,
-      date: h.recordDate,
-      fact: `주당 ${won(h.perShare)}`,
-    });
+  const texts = result._texts ?? {};
+  const decisionSource = (d: DividendDecision, extraFact?: string): SourceInfo => ({
+    source_id: d.source_id,
+    url: d.url,
+    title: d.title,
+    date: d.date,
+    fact: extraFact ?? dividendFact(d.perShare, d.kind),
+    corpus: [d.title, d.date, texts[d.source_id] ?? "", JSON.stringify(forLlmValue(d))],
+    dividendPerShare: d.perShare,
+  });
+  const out: SourceInfo[] = [];
+  for (const d of result.decisionsInWindow) {
+    const fact =
+      d.perShare === null
+        ? undefined
+        : d.previous
+          ? `주당 ${won(d.perShare)}(${d.kind}) — 직전 같은 종류 ${won(d.previous.perShare)} 대비 ${pct(d.changePct)}`
+          : `주당 ${won(d.perShare)}(${d.kind}) — 직전 같은 종류 배당결정 없음`;
+    out.push(decisionSource(d, fact));
   }
+  for (const d of result.earlierDecisions) out.push(decisionSource(d));
   return out;
 }
 
-/** LLM 에게 넘길 때는 url 을 뺍니다(판정에 쓸모없고 토큰만 늘어남). */
+const forLlmValue = (v: unknown) =>
+  JSON.parse(JSON.stringify(v, (k, val) => (k === "url" || k.startsWith("_") ? undefined : val))) as unknown;
+
+/** LLM 에게 넘길 때는 url 과 `_` 로 시작하는 내부 칸(본문 전체 등)을 뺍니다. */
 export function forLlm(result: ToolResult): Record<string, unknown> {
-  return JSON.parse(JSON.stringify(result, (k, v) => (k === "url" ? undefined : v))) as Record<string, unknown>;
+  return forLlmValue(result) as Record<string, unknown>;
 }

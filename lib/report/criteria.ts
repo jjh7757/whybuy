@@ -22,7 +22,7 @@ export const VERDICT_LABELS: Record<Verdict, string> = {
   not_checkable: "대조 대상 없음",
 };
 
-export type ToolName = "list_disclosures" | "get_financials" | "get_dividend";
+export type ToolName = "list_disclosures" | "get_financials" | "get_dividend" | "read_disclosure";
 
 export type Criterion = {
   /** false 면 에이전트(LLM)를 부르지 않습니다. 호출 0. */
@@ -40,12 +40,13 @@ export type Criterion = {
 /** 에이전트가 판정하는 유형(점수 6절의 "확인할 수 있는 근거" 와 같은 목록) */
 export const CHECKABLE_BUY_TYPES = ["earnings", "dividend", "industry", "news"] as const;
 
+// 13.3 표. read_disclosure 는 목록에서 본 공시 하나의 본문을 여는 도구라 모든 유형에 엽니다.
 const AGENT: Record<string, ToolName[]> = {
-  earnings: ["get_financials", "list_disclosures"],
-  dividend: ["get_dividend", "list_disclosures"],
+  earnings: ["get_financials", "list_disclosures", "read_disclosure"],
+  dividend: ["get_dividend", "list_disclosures", "read_disclosure"],
   // 뉴스 기사는 증거로 쓰지 않고 공시만 봅니다(10절 결정 4).
-  industry: ["list_disclosures"],
-  news: ["list_disclosures"],
+  industry: ["list_disclosures", "read_disclosure"],
+  news: ["list_disclosures", "read_disclosure"],
 };
 
 const NO_AGENT = (fixedVerdict: Verdict | null, fixedSummary: string, showRatios = false): Criterion => ({
