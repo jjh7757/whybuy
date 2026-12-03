@@ -1,0 +1,292 @@
+import { describe, expect, it, vi } from "vitest";
+import type { GeminiContent, GeminiToolsResult } from "@/lib/gemini";
+import {
+  checkOrder,
+  checkOrderBaseline,
+  MAX_TOOL_CALLS,
+  parseAnswer,
+  systemPrompt,
+  verifyAnswer,
+  type AgentDeps,
+  type CheckInput,
+} from "@/lib/report/agent";
+import { criterionFor } from "@/lib/report/criteria";
+import { checkWindow } from "@/lib/report/dates";
+import type { SourceInfo, ToolResult } from "@/lib/report/tools";
+
+const ORDER: CheckInput = {
+  stockCode: "005930",
+  stockName: "삼성전자",
+  corpCode: "00126380",
+  orderDate: "2024-08-01",
+  asOf: "2024-12-31",
+  reasonType: "earnings",
+  reasonMemo: "3분기 영업이익이 늘 것 같음",
+};
+
+const FIN: ToolResult = {
+  tool: "get_financials",
+  ok: true,
+  since: "2024-08-02",
+  until: "2024-12-31",
+  report: {
+    source_id: "20241114000123",
+    title: "분기보고서 (2024.09)",
+    date: "2024-11-14",
+    url: "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20241114000123",
+    period: "2024 Q3",
+    fsDiv: "연결",
+  },
+  lines: [
+    {
+      source_id: "fin:2024Q3:operating_income",
+      account: "영업이익",
+      basis: "당기",
+      currentPeriod: "2024.07.01 ~ 2024.09.30",
+      previousPeriod: "2023.07.01 ~ 2023.09.30",
+      current: 9_100,
+      previous: 2_400,
+      yoyPct: 279.2,
+      direction: "up",
+    },
+  ],
+};
+
+const text = (t: string): GeminiToolsResult => ({
+  ok: true,
+  kind: "text",
+  text: t,
+  modelContent: { role: "model", parts: [{ text: t }] },
+});
+
+const call = (name: string): GeminiToolsResult => ({
+  ok: true,
+  kind: "calls",
+  calls: [{ name, args: {} }],
+  modelContent: { role: "model", parts: [{ functionCall: { name, args: {} } }] },
+});
+
+function deps(script: GeminiToolsResult[]): AgentDeps & { llm: ReturnType<typeof vi.fn>; runTool: ReturnType<typeof vi.fn> } {
+  const queue = [...script];
+  return {
+    llm: vi.fn(async () => queue.shift() ?? text('{"verdict":"unknown","summary":"끝","evidence":[]}')),
+    runTool: vi.fn(async () => FIN),
+  };
+}
+
+describe("criterionFor", () => {
+  it("gut · undervalued 는 에이전트를 부르지 않고 not_checkable", () => {
+    expect(criterionFor("gut")).toMatchObject({ runAgent: false, fixedVerdict: "not_checkable", tools: [] });
+    expect(criterionFor("undervalued")).toMatchObject({
+      runAgent: false,
+      fixedVerdict: "not_checkable",
+      showRatios: true,
+    });
+  });
+
+  it("매도 근거는 판정하지 않는다(verdict null)", () => {
+    for (const t of ["stop_loss", "take_profit", "target_reached", "changed_mind", "gut"]) {
+      expect(criterionFor(t, "sell")).toMatchObject({ runAgent: false, fixedVerdict: null });
+    }
+  });
+
+  it("유형별로 열 도구가 정해져 있다(뉴스 도구 없음)", () => {
+    expect(criterionFor("earnings").tools).toEqual(["get_financials", "list_disclosures"]);
+    expect(criterionFor("dividend").tools).toEqual(["get_dividend", "list_disclosures"]);
+    expect(criterionFor("industry").tools).toEqual(["list_disclosures"]);
+    expect(criterionFor("news").tools).toEqual(["list_disclosures"]);
+  });
+});
+
+describe("checkWindow", () => {
+  it("매수일 다음 날 ~ 기준일, 당일이면 null", () => {
+    expect(checkWindow("2024-08-01", "2024-12-31")).toEqual({ since: "2024-08-02", until: "2024-12-31" });
+    expect(checkWindow("2024-12-31", "2024-12-31")).toBeNull();
+    expect(checkWindow("2024-02-28", "2024-03-01")).toEqual({ since: "2024-02-29", until: "2024-03-01" });
+  });
+});
+
+describe("parseAnswer", () => {
+  it("코드 블록으로 감싼 JSON 도 읽는다", () => {
+    const r = parseAnswer('```json\n{"verdict":"confirmed","summary":"확인","evidence":[{"source_id":"1","quote":"q"}]}\n```');
+    expect(r).toEqual({ verdict: "confirmed", summary: "확인", evidence: [{ source_id: "1", quote: "q" }] });
+  });
+  it("JSON 이 아니면 null", () => {
+    expect(parseAnswer("확인됐습니다")).toBeNull();
+  });
+});
+
+describe("verifyAnswer", () => {
+  const sources: Record<string, SourceInfo> = {
+    "20241114000123": { source_id: "20241114000123", url: "u", title: "분기보고서 (2024.09)" },
+    "fin:2024Q3:operating_income": {
+      source_id: "fin:2024Q3:operating_income",
+      url: "u",
+      title: "영업이익",
+      fact: "영업이익(당기) 9,100원 — 전년 같은 기간 2,400원 대비 +279.2%",
+    },
+  };
+
+  it("도구 결과에 없는 source_id 를 들면 unknown 으로 바꾼다", () => {
+    const v = verifyAnswer(
+      {
+        verdict: "confirmed",
+        summary: "확인됩니다",
+        evidence: [
+          { source_id: "20241114000123", quote: "분기보고서" },
+          { source_id: "20990101999999", quote: "지어낸 공시" },
+        ],
+      },
+      sources,
+    );
+    expect(v.verdict).toBe("unknown");
+    expect(v.fabricated).toBe(1);
+    expect(v.evidence.map((e) => e.source_id)).toEqual(["20241114000123"]);
+  });
+
+  it("confirmed · contradicted 인데 증거가 0개면 unknown", () => {
+    for (const verdict of ["confirmed", "contradicted"]) {
+      const v = verifyAnswer({ verdict, summary: "s", evidence: [] }, sources);
+      expect(v.verdict).toBe("unknown");
+      expect(v.fabricated).toBe(0);
+    }
+  });
+
+  it("화면 숫자(fact)는 LLM 글이 아니라 도구 결과에서 붙인다", () => {
+    const v = verifyAnswer(
+      {
+        verdict: "confirmed",
+        summary: "확인",
+        evidence: [{ source_id: "fin:2024Q3:operating_income", quote: "영업이익 999% 증가" }],
+      },
+      sources,
+    );
+    expect(v.verdict).toBe("confirmed");
+    expect(v.evidence[0].fact).toContain("+279.2%");
+    expect(v.evidence[0].url).toBe("u");
+  });
+
+  it("not_checkable 같은 다른 값은 unknown 으로", () => {
+    expect(verifyAnswer({ verdict: "not_checkable", summary: "", evidence: [] }, sources).verdict).toBe("unknown");
+    expect(verifyAnswer(null, sources).verdict).toBe("unknown");
+  });
+});
+
+describe("checkOrder", () => {
+  it("gut · undervalued · 매도 근거는 LLM · 도구 호출 0", async () => {
+    for (const input of [
+      { ...ORDER, reasonType: "gut" },
+      { ...ORDER, reasonType: "undervalued" },
+      { ...ORDER, reasonType: "stop_loss", side: "sell" as const },
+    ]) {
+      const d = deps([]);
+      const r = await checkOrder(input, d);
+      expect(d.llm).not.toHaveBeenCalled();
+      expect(d.runTool).not.toHaveBeenCalled();
+      expect(r.llmCalls).toBe(0);
+      expect(r.toolCalls).toBe(0);
+      expect(r.verdict).toBe(input.side === "sell" ? null : "not_checkable");
+    }
+  });
+
+  it("도구를 부르고 그 결과의 출처로 판정하면 그대로 저장한다", async () => {
+    const d = deps([
+      call("get_financials"),
+      text(
+        '{"verdict":"confirmed","summary":"근거로 든 영업이익 증가는 3분기 보고서에서 확인됩니다.","evidence":[{"source_id":"fin:2024Q3:operating_income","quote":"영업이익"}]}',
+      ),
+    ]);
+    const r = await checkOrder(ORDER, d);
+    expect(r.verdict).toBe("confirmed");
+    expect(r.status).toBe("done");
+    expect(r.toolCalls).toBe(1);
+    expect(r.llmCalls).toBe(2);
+    expect(r.toolsUsed).toEqual(["get_financials"]);
+    expect(r.evidence[0].url).toContain("20241114000123");
+    // 도구에는 코드가 정한 확인 구간이 넘어간다
+    expect(d.runTool).toHaveBeenCalledWith("get_financials", {
+      since: "2024-08-02",
+      until: "2024-12-31",
+      corpCode: "00126380",
+      stockCode: "005930",
+    });
+    // 두 번째 LLM 호출에는 도구 결과(functionResponse)가 대화에 붙어 있다
+    const contents = d.llm.mock.calls[1][0] as GeminiContent[];
+    expect(contents.at(-1)?.parts[0].functionResponse?.name).toBe("get_financials");
+  });
+
+  it("지어낸 출처를 들면 unknown 이고 fabricated 로 센다", async () => {
+    const d = deps([
+      call("get_financials"),
+      text('{"verdict":"confirmed","summary":"확인","evidence":[{"source_id":"20240000000000","quote":"?"}]}'),
+    ]);
+    const r = await checkOrder(ORDER, d);
+    expect(r.verdict).toBe("unknown");
+    expect(r.fabricated).toBe(1);
+  });
+
+  it(`도구 호출은 ${MAX_TOOL_CALLS}번까지, 넘으면 도구를 닫고(mode NONE) 답하게 한다`, async () => {
+    const d = deps([
+      call("list_disclosures"),
+      call("list_disclosures"),
+      call("get_financials"),
+      call("list_disclosures"),
+      text('{"verdict":"unknown","summary":"아직 실적이 없습니다.","evidence":[]}'),
+    ]);
+    const r = await checkOrder(ORDER, d);
+    expect(r.toolCalls).toBe(MAX_TOOL_CALLS);
+    expect(r.llmCalls).toBe(5);
+    const lastOptions = d.llm.mock.calls[4][3] as { mode?: string };
+    expect(lastOptions.mode).toBe("NONE");
+    expect(r.verdict).toBe("unknown");
+  });
+
+  it("열리지 않은 도구는 실행하지 않는다", async () => {
+    const d = deps([call("get_dividend"), text('{"verdict":"unknown","summary":"s","evidence":[]}')]);
+    const r = await checkOrder(ORDER, d);
+    expect(d.runTool).not.toHaveBeenCalled();
+    expect(r.toolCalls).toBe(0);
+  });
+
+  it("LLM 이 실패하면 failed + unknown, throw 하지 않는다", async () => {
+    const d = deps([{ ok: false, reason: "HTTP 500" }]);
+    const r = await checkOrder(ORDER, d);
+    expect(r.status).toBe("failed");
+    expect(r.verdict).toBe("unknown");
+  });
+
+  it("매수 당일이거나 DART 코드가 없으면 LLM 을 부르지 않고 unknown", async () => {
+    for (const input of [{ ...ORDER, asOf: ORDER.orderDate }, { ...ORDER, corpCode: null }]) {
+      const d = deps([]);
+      const r = await checkOrder(input, d);
+      expect(d.llm).not.toHaveBeenCalled();
+      expect(r.verdict).toBe("unknown");
+    }
+  });
+});
+
+describe("checkOrderBaseline", () => {
+  it("열린 도구를 코드가 한 번씩 부르고 LLM 은 1번, 도구 선언 없이", async () => {
+    const d = deps([
+      text('{"verdict":"confirmed","summary":"확인","evidence":[{"source_id":"20241114000123","quote":"분기보고서"}]}'),
+    ]);
+    const r = await checkOrderBaseline(ORDER, d);
+    expect(d.runTool).toHaveBeenCalledTimes(2);
+    expect(d.llm).toHaveBeenCalledTimes(1);
+    expect(d.llm.mock.calls[0][1]).toEqual([]);
+    expect(r.llmCalls).toBe(1);
+    expect(r.verdict).toBe("confirmed");
+  });
+});
+
+describe("systemPrompt", () => {
+  it("판정 기준표 · 금지 규칙 · 이 기능용 한 줄이 들어간다", () => {
+    for (const mode of ["agent", "baseline"] as const) {
+      const p = systemPrompt(mode);
+      expect(p).toContain("특정 종목의 매수·매도를 권유하지 마십시오");
+      expect(p).toContain("매수 · 매도 결정이 옳았는지는 말하지 마십시오");
+      expect(p).toContain("구간 안 첫 실적");
+      expect(p).toContain("애매하면 unknown");
+    }
+  });
+});
