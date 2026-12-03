@@ -160,6 +160,35 @@ describe("verifyAnswer", () => {
     },
   };
 
+  it("재무 출처(fin:)는 숫자를 자기 말로 옮긴 인용도 버리지 않는다 — 화면은 코드 값을 씀", () => {
+    const v = verifyAnswer(
+      {
+        verdict: "confirmed",
+        summary: "확인됩니다",
+        evidence: [{ source_id: "fin:2024Q3:operating_income", quote: "영업이익 9,100원으로 전년 대비 279% 증가" }],
+      },
+      sources,
+      "earnings",
+    );
+    expect(v.verdict).toBe("confirmed");
+    expect(v.droppedQuotes).toBe(0);
+    expect(v.evidence[0].fact).toBe(sources["fin:2024Q3:operating_income"].fact);
+  });
+
+  it("공시 출처는 원문에 없는 인용을 여전히 버린다", () => {
+    const v = verifyAnswer(
+      {
+        verdict: "confirmed",
+        summary: "확인됩니다",
+        evidence: [{ source_id: "20241114000123", quote: "영업이익이 크게 늘었다" }],
+      },
+      sources,
+      "earnings",
+    );
+    expect(v.verdict).toBe("unknown");
+    expect(v.droppedQuotes).toBe(1);
+  });
+
   it("도구 결과에 없는 source_id 를 들면 unknown 으로 바꾼다", () => {
     const v = verifyAnswer(
       {

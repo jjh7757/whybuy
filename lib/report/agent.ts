@@ -278,7 +278,12 @@ export function verifyAnswer(
 
   const known = raw.evidence.filter((e) => e.source_id && Object.hasOwn(sources, e.source_id));
   const fabricated = raw.evidence.length - known.length;
-  const quoted = known.filter((e) => quoteFound(e.quote, sources[e.source_id].corpus));
+  // 🔴 재무 출처(`fin:...`)는 숫자를 코드가 계산하고 화면도 코드 값(`fact`)만 씁니다. LLM 이
+  // 그 숫자를 자기 말로 옮긴 인용까지 문자 대조로 버리면, 맞는 판정이 보류됩니다(2차 채점에서
+  // 실적 판정이 모두 이렇게 보류됨). 재무 출처는 source_id 가 이번 도구 결과에 있는지만 봅니다.
+  const quoted = known.filter(
+    (e) => e.source_id.startsWith("fin:") || quoteFound(e.quote, sources[e.source_id].corpus),
+  );
   const droppedQuotes = known.length - quoted.length;
   const evidence: EvidenceItem[] = quoted.map((e) => {
     const s = sources[e.source_id];
