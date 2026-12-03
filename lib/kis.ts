@@ -406,14 +406,28 @@ export async function getDividends(stockCode: string): Promise<Dividend[]> {
   const now = new Date();
   const twoYearsAgo = new Date(now);
   twoYearsAgo.setFullYear(twoYearsAgo.getFullYear() - 2);
+  return getDividendsBetween(stockCode, kstDateString(twoYearsAgo), kstDateString(now));
+}
 
+/**
+ * 배당기준일이 `fromYmd` ~ `toYmd`(YYYYMMDD) 사이인 배당 내역을 최신순으로 반환합니다.
+ *
+ * 🔴 `getDividends` 에서 기간만 인자로 뺀 함수입니다. 근거 확인 보고서의 배당
+ * 도구(lib/report/tools.ts)는 "매수일 다음 날 ~ 기준일" 확인 구간에 맞춰 과거
+ * 기간을 물어야 해서, 오늘 기준 2년으로 고정된 원래 함수를 그대로 쓸 수 없습니다.
+ */
+export async function getDividendsBetween(
+  stockCode: string,
+  fromYmd: string,
+  toYmd: string,
+): Promise<Dividend[]> {
   const data = (await callKis("/uapi/domestic-stock/v1/ksdinfo/dividend", {
     trId: "HHKDB669102C0",
     query: {
       CTS: "",
       GB1: "0",
-      F_DT: kstDateString(twoYearsAgo),
-      T_DT: kstDateString(now),
+      F_DT: fromYmd,
+      T_DT: toYmd,
       SHT_CD: stockCode,
       HIGH_GB: "",
     },
