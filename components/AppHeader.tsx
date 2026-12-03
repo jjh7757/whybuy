@@ -5,6 +5,7 @@ const NAV = [
   { href: "/", label: "내 계좌" },
   { href: "/trade", label: "종목 찾아보기" },
   { href: "/journal", label: "지난 근거" },
+  { href: "/report", label: "습관 보고서" },
 ];
 
 /**
@@ -12,6 +13,7 @@ const NAV = [
  *
  * 화면 사이 이동을 첫 화면의 카드 3개에만 두면, 다른 화면에 들어간 뒤에는
  * 뒤로 가기 말고는 길이 없습니다(REQ-05). 머리말에 같은 3개를 항상 둡니다.
+ * 보고서 화면(/report)은 첫 화면 카드에 없지만 머리말에서만 들어갑니다.
  */
 export function AppHeader({
   current,

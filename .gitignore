@@ -39,3 +39,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# 평가 결과(정답 세트 eval/gold 는 커밋)
+/eval/results/
+/eval/gold/tools/cache/
+__pycache__/
+/eval/gold2/tools/cache/

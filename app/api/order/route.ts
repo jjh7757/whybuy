@@ -12,6 +12,43 @@ export const dynamic = "force-dynamic";
 const BUY_REASON_VALUES = new Set<string>(BUY_REASON_TYPES.map((r) => r.value));
 const SELL_REASON_VALUES = new Set<string>(SELL_REASON_TYPES.map((r) => r.value));
 
+type Ratios = { per: number | null; pbr: number | null };
+
+/**
+ * 주문 시점 PER · PBR 을 `orders` 에 남깁니다(근거 확인 보고서의 저평가 근거, 설계서 10절 결정 2).
+ *
+ * 🔴 주문 행 insert 에 넣지 않고 따로 update 하며, 실패는 모두 삼킵니다. 시세를 못 받거나
+ * 열이 아직 없어도(마이그레이션 전) 주문은 막지 않아야 합니다 — AI · 부가 기능이 본
+ * 기능을 막지 않는다는 기존 원칙(예외 2.7). 못 받으면 null 로 남고, 보고서는 "매수 때 값
+ * 없음" 으로 보여 줍니다.
+ *
+ * PER · PBR 은 종목 상세 화면과 같은 시세 조회(getQuote)의 값입니다. 지정가는 시세를
+ * 다시 묻지 않았으므로 매수일 때만 한 번 더 묻습니다(매도 근거에는 PER 이 쓰이지 않음).
+ */
+async function saveRatiosAtOrder(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  orderId: number,
+  stockCode: string,
+  side: "buy" | "sell",
+  known: Ratios | null,
+) {
+  try {
+    let ratios = known;
+    if (!ratios && side === "buy") {
+      const quote = await getQuote(stockCode);
+      ratios = { per: quote.per, pbr: quote.pbr };
+    }
+    if (!ratios) return;
+    const { error } = await supabase
+      .from("orders")
+      .update({ per_at_order: ratios.per, pbr_at_order: ratios.pbr })
+      .eq("id", orderId);
+    if (error) console.error("[/api/order] PER · PBR 저장 실패", error);
+  } catch (err) {
+    console.error("[/api/order] PER · PBR 조회 실패", err);
+  }
+}
+
 type Body = {
   stockCode?: string;
   side?: "buy" | "sell";
@@ -135,11 +172,15 @@ export async function POST(request: Request) {
   // 지정가는 사용자가 이미 가격을 정했으니 시세를 다시 물어볼 필요가 없습니다
   // (KIS 레이트리밋 예산도 아낍니다). 시장가만 현재가를 조회합니다.
   let price: number;
+  // 시장가는 이미 받은 시세의 PER · PBR 을 주문 시점 값으로 그대로 씁니다(KIS 호출 아낌).
+  let ratiosAtOrder: Ratios | null = null;
   if (orderType === "limit") {
     price = limitPrice as number;
   } else {
     try {
-      price = (await getQuote(stockCode)).price;
+      const quote = await getQuote(stockCode);
+      price = quote.price;
+      ratiosAtOrder = { per: quote.per, pbr: quote.pbr };
     } catch (err) {
       console.error("[/api/order] 시세 조회 실패", err);
       return NextResponse.json(
@@ -259,6 +300,7 @@ export async function POST(request: Request) {
     reason_type: reasonType,
     has_memo: reasonMemo !== null,
   });
+  await saveRatiosAtOrder(supabase, orderRow.id, stockCode, side, ratiosAtOrder);
 
   try {
     const place = side === "sell" ? placeSellOrder : placeBuyOrder;

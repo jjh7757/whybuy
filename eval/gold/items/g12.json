@@ -1,0 +1,16 @@
+{
+  "id": "g12",
+  "stock_code": "035420",
+  "stock_name": "NAVER",
+  "corp_code": "00266961",
+  "order_date": "2025-05-16",
+  "as_of": "2025-07-25",
+  "side": "buy",
+  "reason_type": "earnings",
+  "reason_memo": "커머스 쪽이 커지고 있어서 2분기 영업이익 작년보다 늘 듯",
+  "gold": {
+    "verdict": "unknown",
+    "evidence": [],
+    "note": "구간(2025-05-17~2025-07-25) 안 공시는 지배구조 · 대규모기업집단 · IR 개최 안내 · 임원 소유상황 등이고 분기 · 반기 보고서나 잠정실적 공시가 없습니다(1분기 분기보고서는 2025-05-15 로 구간 밖). unknown 입니다."
+  }
+}
