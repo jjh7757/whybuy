@@ -14,6 +14,9 @@ export async function logEvent(
   payload?: Record<string, unknown>,
   orderId?: number,
 ) {
+  // 🔴 평가 스크립트(scripts/eval_report_agent.ts)가 켭니다. 평가 중 Gemini 실패 등이
+  // 운영 event_logs 에 섞이면 운영 지표를 믿을 수 없게 됩니다.
+  if (process.env.WHYBUY_EVAL === "1") return;
   try {
     const supabase = createAdminClient();
     await supabase.from("event_logs").insert({
