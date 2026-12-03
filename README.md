@@ -41,6 +41,14 @@
 ## 아키텍처
 ![아키텍처](docs/architecture.png)
 
+### 전체적인 구조/흐름
+1. 사용자는 Google 계정으로 로그인한 뒤(Supabase Auth · Google OAuth) Next.js 화면에서 종목을 찾아보고, 근거를 골라 주문합니다.
+2. 화면의 요청은 같은 Next.js 프로젝트의 Route Handler(조회 · 주문 · AI)가 받습니다.
+3. 시세 조회와 모의 주문은 KIS Open API 로 나가는데, 모든 호출이 `callKis` 전역 큐를 거쳐 1.1초 간격으로 나가 초당 1건 제한에 걸리지 않습니다.
+4. 주문과 근거는 Supabase(PostgreSQL + RLS)에 사용자별로 저장되고, 보유 종목 · 남은 예산도 이 주문 기록으로 계산합니다.
+5. 공시는 DART 에서 받고, 숫자 해석과 근거 회고 글은 Gemini 가 씁니다(매수 · 매도 권유는 하지 않습니다).
+6. 화면과 Route Handler 는 한 프로젝트로 Vercel(`icn1` 리전)에 올라가며, GitHub 에 push 하면 Vercel 이 자동 배포합니다.
+
 ## 기술적 고민
 ### KIS 레이트리밋(초당 1건, `EGW00201`)
 - 문제: 기능마다 KIS 를 따로 부르면 앱키당 초당 1건 제한에 걸립니다.
