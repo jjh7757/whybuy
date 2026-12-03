@@ -279,10 +279,18 @@ export function verifyAnswer(
   const known = raw.evidence.filter((e) => e.source_id && Object.hasOwn(sources, e.source_id));
   const fabricated = raw.evidence.length - known.length;
   // 🔴 재무 출처(`fin:...`)는 숫자를 코드가 계산하고 화면도 코드 값(`fact`)만 씁니다. LLM 이
-  // 그 숫자를 자기 말로 옮긴 인용까지 문자 대조로 버리면, 맞는 판정이 보류됩니다(2차 채점에서
-  // 실적 판정이 모두 이렇게 보류됨). 재무 출처는 source_id 가 이번 도구 결과에 있는지만 봅니다.
-  const quoted = known.filter(
-    (e) => e.source_id.startsWith("fin:") || quoteFound(e.quote, sources[e.source_id].corpus),
+  // 그 숫자를 자기 말로 옮긴 인용까지 문자 대조로 버리면 맞는 판정이 보류됩니다(2차 채점에서
+  // 실적 판정이 모두 이렇게 보류됨). 그래서 재무 출처는 문자 대조 대신 **방향**을 봅니다:
+  // 확인됨의 증거면 코드 증감률이 +, 어긋남의 증거면 − 여야 하고, 숫자가 없으면 버립니다.
+  const finAgrees = (id: string): boolean => {
+    const y = sources[id].yoyPct;
+    if (typeof y !== "number") return false;
+    if (raw.verdict === "confirmed") return y > 0;
+    if (raw.verdict === "contradicted") return y < 0;
+    return true;
+  };
+  const quoted = known.filter((e) =>
+    e.source_id.startsWith("fin:") ? finAgrees(e.source_id) : quoteFound(e.quote, sources[e.source_id].corpus),
   );
   const droppedQuotes = known.length - quoted.length;
   const evidence: EvidenceItem[] = quoted.map((e) => {

@@ -53,6 +53,8 @@ export type SourceInfo = {
   corpus: string[];
   /** 코드가 본문에서 읽은 보통주 1주당 배당금(무배당 0). 배당 판정 검사(13.1)가 봅니다. */
   dividendPerShare?: number | null;
+  /** 재무 출처(`fin:...`)의 전년 같은 기간 대비 증감률(코드 계산). 판정 방향 검사가 봅니다. */
+  yoyPct?: number | null;
 };
 
 export type DisclosureItem = { source_id: string; title: string; date: string; url: string };
@@ -631,6 +633,7 @@ export function sourcesOf(result: ToolResult): SourceInfo[] {
         fact,
         // LLM 이 본 꼴(JSON 의 날 숫자)로 옮겨도 맞도록 그 글도 넣습니다.
         corpus: [title, fact, JSON.stringify(l)],
+        yoyPct: l.current !== null && l.previous !== null ? l.yoyPct : null,
       });
     }
     return out;

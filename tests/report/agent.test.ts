@@ -142,6 +142,7 @@ describe("verifyAnswer", () => {
       title: "영업이익",
       fact: "영업이익(당기) 9,100원 — 전년 같은 기간 2,400원 대비 +279.2%",
       corpus: ["영업이익", "영업이익(당기) 9,100원 — 전년 같은 기간 2,400원 대비 +279.2%"],
+      yoyPct: 279.2,
     },
     // 목록에서만 본 배당결정(금액 없음)과 본문에서 금액을 읽은 배당결정
     "20240130000001": {
@@ -233,7 +234,7 @@ describe("verifyAnswer", () => {
       {
         verdict: "confirmed",
         summary: "확인",
-        evidence: [{ source_id: "fin:2024Q3:operating_income", quote: "영업이익 999% 증가" }],
+        evidence: [{ source_id: "20240130000001", quote: "배당을 크게 늘렸다" }],
       },
       sources,
     );
@@ -249,7 +250,7 @@ describe("verifyAnswer", () => {
         summary: "확인",
         evidence: [
           { source_id: "20241114000123", quote: "분기보고서(2024.09)" },
-          { source_id: "fin:2024Q3:operating_income", quote: "+300%" },
+          { source_id: "20240130000001", quote: "없는 글" },
         ],
       },
       sources,
@@ -257,6 +258,20 @@ describe("verifyAnswer", () => {
     expect(v.verdict).toBe("confirmed");
     expect(v.droppedQuotes).toBe(1);
     expect(v.evidence.map((e) => e.source_id)).toEqual(["20241114000123"]);
+  });
+
+  it("재무 출처의 증감 방향이 판정과 반대면 그 증거를 버린다", () => {
+    const v = verifyAnswer(
+      {
+        verdict: "contradicted",
+        summary: "줄었습니다",
+        evidence: [{ source_id: "fin:2024Q3:operating_income", quote: "영업이익 감소" }],
+      },
+      sources,
+      "earnings",
+    );
+    expect(v.verdict).toBe("unknown");
+    expect(v.droppedQuotes).toBe(1);
   });
 
   it("배당 근거의 confirmed · contradicted 는 주당 배당금(0 포함)을 읽은 출처가 있어야 한다(13.1)", () => {
