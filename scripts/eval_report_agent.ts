@@ -74,6 +74,8 @@ async function main() {
 
   // 🔴 .env.local 을 직접 읽되 값은 찍지 않습니다(불러온 파일 이름 안내도 끕니다).
   loadEnvConfig(root, true, { info: () => {}, error: () => {} });
+  // 평가 중에는 운영 event_logs 에 쓰지 않습니다(lib/events.ts).
+  process.env.WHYBUY_EVAL = "1";
   const missing = ["GEMINI_API_KEY", "DART_API_KEY"].filter((k) => !process.env[k]);
   if (missing.length) {
     console.error(`환경변수가 없습니다: ${missing.join(", ")} (.env.local 확인)`);
