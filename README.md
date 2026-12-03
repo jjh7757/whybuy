@@ -39,16 +39,7 @@
 | 배포 | Vercel (`icn1` — KIS 왕복 지연 단축) |
 
 ## 아키텍처
-```
-브라우저
-  └─ Next.js App Router (Vercel icn1)
-       ├─ 화면: /  /trade  /journal
-       ├─ Route Handler 15개 (조회 · 주문 · AI)
-       ├─→ KIS Open API (시세 · 모의 주문, 전역 큐 callKis)
-       ├─→ Gemini API (해석 · 회고, 주문 경로 밖)
-       ├─→ DART 공시 · Google 뉴스 RSS
-       └─→ Supabase (orders · rationales · user_wallets 등 6개 테이블)
-```
+![아키텍처](docs/architecture.png)
 
 ## 기술적 고민
 ### KIS 레이트리밋(초당 1건, `EGW00201`)
